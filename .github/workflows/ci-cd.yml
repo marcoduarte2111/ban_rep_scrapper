@@ -5,40 +5,61 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
+  # -------------------------
+  # 1) TESTS (venv = env)
+  # -------------------------
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Create venv 'env' & install deps
+
+      - name: Create venv 'env' & install deps (requirements.txt)
         run: |
           python -m venv env
           source env/bin/activate
           pip install --upgrade pip
-          pip install fastapi uvicorn pymysql boto3 pytest
-      - name: Run tests
+          pip install -r requirements.txt
+
+      - name: Run unit tests
         run: |
           source env/bin/activate
           pytest -q tests/test_all.py
 
+  # -------------------------
+  # 2) DEPLOY (runs only if tests pass)
+  # -------------------------
   deploy:
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # AWS credentials
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region:            ${{ secrets.AWS_REGION }}
 
-      # Ensure RDS (MySQL) exists (idempotent)
+      - name: Create venv 'env' & install deploy deps (requirements.txt)
+        run: |
+          python -m venv env
+          source env/bin/activate
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ---------- RDS (idempotent) ----------
       - name: Create RDS if needed
         run: |
           aws rds create-db-instance \
@@ -52,44 +73,41 @@ jobs:
             --publicly-accessible \
             --no-multi-az || true
 
-      # Get RDS endpoint as DB_HOST
+      - name: Wait for RDS to be available
+        run: |
+          aws rds wait db-instance-available --db-instance-identifier dolar-db
+
       - name: Get RDS endpoint
         run: |
-          echo "DB_HOST=$(aws rds describe-db-instances --db-instance-identifier dolar-db \
+          echo "DB_HOST=$(aws rds describe-db-instances \
+            --db-instance-identifier dolar-db \
             --query 'DBInstances[0].Endpoint.Address' --output text)" >> $GITHUB_ENV
 
-      # Create venv 'env' for deploy tools
-      - name: Create venv 'env' & install deploy deps
-        run: |
-          python -m venv env
-          source env/bin/activate
-          pip install --upgrade pip
-          pip install zappa pymysql
-
-      # Inject DB env into processor zappa settings
-      - name: Inject DB env (processor)
+      # ---------- Processor: inject DB env into its Zappa settings ----------
+      - name: Inject DB env into processor/zappa_settings.json
         run: |
           sed -i "s/REPLACE_DB_HOST/${DB_HOST}/" processor/zappa_settings.json
           sed -i "s/REPLACE_DB_USER/${{ secrets.DB_USER }}/" processor/zappa_settings.json
           sed -i "s/REPLACE_DB_PASS/${{ secrets.DB_PASS }}/" processor/zappa_settings.json
           sed -i "s/REPLACE_DB_NAME/${{ secrets.DB_NAME }}/" processor/zappa_settings.json
+          # If you parametrize the bucket via secret, uncomment next line and put REPLACE_BUCKET in your settings
+          # sed -i "s/REPLACE_BUCKET/${{ secrets.S3_BUCKET_RAW }}/" processor/zappa_settings.json
 
-      # Deploy downloader lambda (Zappa)
-      - name: Deploy/Update downloader
+      # ---------- Deploy Zappa Lambdas ----------
+      - name: Deploy/Update downloader (Zappa)
         run: |
           source env/bin/activate
           zappa update dev -s downloader/zappa_settings.json || \
           zappa deploy dev -s downloader/zappa_settings.json
 
-      # Deploy processor lambda (Zappa)
-      - name: Deploy/Update processor
+      - name: Deploy/Update processor (Zappa)
         run: |
           source env/bin/activate
           zappa update dev -s processor/zappa_settings.json || \
           zappa deploy dev -s processor/zappa_settings.json
 
-      # Simple EC2 launch for FastAPI (prints PUBLIC IP only)
-      - name: Security group (port 8000)
+      # ---------- EC2 for FastAPI ----------
+      - name: Ensure Security Group for port 8000
         run: |
           SG_NAME="fastapi-sg-8000"
           VPC_ID=$(aws ec2 describe-vpcs --query "Vpcs[?IsDefault].VpcId" --output text)
@@ -101,12 +119,12 @@ jobs:
           fi
           echo "SG_ID=$SG_ID" >> $GITHUB_ENV
 
-      - name: Latest Amazon Linux 2023 AMI (via SSM)
+      - name: Get latest Amazon Linux 2023 AMI (SSM)
         run: |
           echo "AMI_ID=$(aws ssm get-parameters --names /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64 \
             --query 'Parameters[0].Value' --output text)" >> $GITHUB_ENV
 
-      - name: Launch EC2 and run FastAPI as service (under ec2-user home)
+      - name: Launch EC2 and run FastAPI as systemd service (under ec2-user)
         env:
           DB_HOST: ${{ env.DB_HOST }}
           DB_PORT: ${{ secrets.DB_PORT }}
@@ -114,6 +132,7 @@ jobs:
           DB_PASS: ${{ secrets.DB_PASS }}
           DB_NAME: ${{ secrets.DB_NAME }}
         run: |
+          # Build user-data script with your fastapi/app.py embedded
           cat > user-data.sh <<'UD'
           #!/bin/bash
           set -e
@@ -156,15 +175,18 @@ jobs:
           systemctl enable --now fastapi
           UD
 
-          # inject app code and envs
+          # Escape and inject local fastapi/app.py into user-data
           APP_CODE=$(sed 's/[&/\]/\\&/g' fastapi/app.py)
           sed -i "s/{{APP_CODE}}/$APP_CODE/" user-data.sh
+
+          # Inject DB envs
           sed -i "s/{{DB_HOST}}/${DB_HOST}/" user-data.sh
           sed -i "s/{{DB_PORT}}/${DB_PORT:-3306}/" user-data.sh
           sed -i "s/{{DB_USER}}/${DB_USER}/" user-data.sh
           sed -i "s/{{DB_PASS}}/${DB_PASS}/" user-data.sh
           sed -i "s/{{DB_NAME}}/${DB_NAME}/" user-data.sh
 
+          # Launch instance
           INSTANCE_ID=$(aws ec2 run-instances \
             --image-id "$AMI_ID" \
             --instance-type t3.micro \
@@ -173,14 +195,15 @@ jobs:
             --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=fastapi-dolar}]' \
             --query 'Instances[0].InstanceId' --output text)
 
+          # Wait & print public IP
           aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
           PUB_IP=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
             --query "Reservations[0].Instances[0].PublicIpAddress" --output text)
           echo "PUBLIC_IP=$PUB_IP" >> $GITHUB_ENV
           echo "FastAPI running at http://$PUB_IP:8000"
 
-      - name: Output App URL (by IP)
+      - name: Output App URL (public IP)
         run: |
-          echo "FastAPI:  http://${PUBLIC_IP}:8000"
-          echo "Health:   http://${PUBLIC_IP}:8000/health"
-          echo "POST ex.: curl -X POST http://${PUBLIC_IP}:8000/query -H 'Content-Type: application/json' -d '{\"start\":\"2025-09-10 17:00\",\"end\":\"2025-09-10 19:00\"}'"
+          echo "FastAPI URL:  http://${PUBLIC_IP}:8000"
+          echo "Health:       http://${PUBLIC_IP}:8000/health"
+          echo "POST example: curl -X POST http://${PUBLIC_IP}:8000/query -H 'Content-Type: application/json' -d '{\"start\":\"2025-09-10 17:00\",\"end\":\"2025-09-10 19:00\"}'"
