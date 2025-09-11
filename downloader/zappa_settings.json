@@ -1,0 +1,29 @@
+{
+  "dev": {
+    "app_function": "scrapper.fetch_and_store",                 // o usa "handler_function" si expones un handler suelto
+    "profile_name": "default",
+    "project_name": "downloader",
+    "runtime": "python3.9",
+    "aws_region": "us-east-1",
+    "exclude": [
+            "boto3",
+            "dateutil",
+            "botocore",
+            "s3transfer",
+            "concurrent"
+        ],
+    "memory_size": 256,
+    "timeout_seconds": 60,
+
+    "environment_variables": {
+      "TARGET_BUCKET": "dolar_raw_e3o2dmi2m"
+    },
+
+    "events": [
+      {
+        "function": "scrapper.fetch_and_store",     // módulo.función a ejecutar
+        "expression": "cron(0 23 * * ? *)"
+      }
+    ]
+  }
+}

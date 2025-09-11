@@ -1,0 +1,31 @@
+{
+  "dev": {
+    "app_function": "processor.handler",
+    "runtime": "python3.11",
+    "region": "us-east-1",
+    "timeout_seconds": 30,
+    "memory_size": 256,
+    "environment_variables": {
+      "DB_HOST": "REPLACE_DB_HOST",
+      "DB_PORT": "3306",
+      "DB_USER": "REPLACE_DB_USER",
+      "DB_PASS": "REPLACE_DB_PASS",
+      "DB_NAME": "REPLACE_DB_NAME",
+      "DB_TABLE": "dólar"
+    },
+    "events": [
+      {
+        "function": "processor.handler",
+        "event_source": {
+          "arn": "arn:aws:s3:::dolar_raw_e3o2dmi2m",
+          "events": ["s3:ObjectCreated:*"],
+          "filters": [
+            {
+              "key": { "filter_rules": [ { "name": "suffix", "value": ".json" } ] }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,186 @@
+name: CI/CD (test -> deploy)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Create venv 'env' & install deps
+        run: |
+          python -m venv env
+          source env/bin/activate
+          pip install --upgrade pip
+          pip install fastapi uvicorn pymysql boto3 pytest
+      - name: Run tests
+        run: |
+          source env/bin/activate
+          pytest -q tests/test_all.py
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # AWS credentials
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      # Ensure RDS (MySQL) exists (idempotent)
+      - name: Create RDS if needed
+        run: |
+          aws rds create-db-instance \
+            --db-instance-identifier dolar-db \
+            --db-instance-class db.t3.micro \
+            --engine mysql \
+            --allocated-storage 20 \
+            --master-username ${{ secrets.DB_USER }} \
+            --master-user-password ${{ secrets.DB_PASS }} \
+            --db-name ${{ secrets.DB_NAME }} \
+            --publicly-accessible \
+            --no-multi-az || true
+
+      # Get RDS endpoint as DB_HOST
+      - name: Get RDS endpoint
+        run: |
+          echo "DB_HOST=$(aws rds describe-db-instances --db-instance-identifier dolar-db \
+            --query 'DBInstances[0].Endpoint.Address' --output text)" >> $GITHUB_ENV
+
+      # Create venv 'env' for deploy tools
+      - name: Create venv 'env' & install deploy deps
+        run: |
+          python -m venv env
+          source env/bin/activate
+          pip install --upgrade pip
+          pip install zappa pymysql
+
+      # Inject DB env into processor zappa settings
+      - name: Inject DB env (processor)
+        run: |
+          sed -i "s/REPLACE_DB_HOST/${DB_HOST}/" processor/zappa_settings.json
+          sed -i "s/REPLACE_DB_USER/${{ secrets.DB_USER }}/" processor/zappa_settings.json
+          sed -i "s/REPLACE_DB_PASS/${{ secrets.DB_PASS }}/" processor/zappa_settings.json
+          sed -i "s/REPLACE_DB_NAME/${{ secrets.DB_NAME }}/" processor/zappa_settings.json
+
+      # Deploy downloader lambda (Zappa)
+      - name: Deploy/Update downloader
+        run: |
+          source env/bin/activate
+          zappa update dev -s downloader/zappa_settings.json || \
+          zappa deploy dev -s downloader/zappa_settings.json
+
+      # Deploy processor lambda (Zappa)
+      - name: Deploy/Update processor
+        run: |
+          source env/bin/activate
+          zappa update dev -s processor/zappa_settings.json || \
+          zappa deploy dev -s processor/zappa_settings.json
+
+      # Simple EC2 launch for FastAPI (prints PUBLIC IP only)
+      - name: Security group (port 8000)
+        run: |
+          SG_NAME="fastapi-sg-8000"
+          VPC_ID=$(aws ec2 describe-vpcs --query "Vpcs[?IsDefault].VpcId" --output text)
+          SG_ID=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=$SG_NAME" \
+            --query "SecurityGroups[0].GroupId" --output text 2>/dev/null || true)
+          if [ -z "$SG_ID" ] || [ "$SG_ID" = "None" ]; then
+            SG_ID=$(aws ec2 create-security-group --group-name "$SG_NAME" --description "FastAPI 8000" --vpc-id "$VPC_ID" --query "GroupId" --output text)
+            aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 8000 --cidr 0.0.0.0/0
+          fi
+          echo "SG_ID=$SG_ID" >> $GITHUB_ENV
+
+      - name: Latest Amazon Linux 2023 AMI (via SSM)
+        run: |
+          echo "AMI_ID=$(aws ssm get-parameters --names /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64 \
+            --query 'Parameters[0].Value' --output text)" >> $GITHUB_ENV
+
+      - name: Launch EC2 and run FastAPI as service (under ec2-user home)
+        env:
+          DB_HOST: ${{ env.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASS: ${{ secrets.DB_PASS }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+        run: |
+          cat > user-data.sh <<'UD'
+          #!/bin/bash
+          set -e
+          yum update -y
+          yum install -y python3-pip
+          pip3 install --upgrade pip
+          pip3 install fastapi uvicorn pymysql
+
+          mkdir -p /home/ec2-user/fastapi
+          chown -R ec2-user:ec2-user /home/ec2-user/fastapi
+
+          cat >/home/ec2-user/fastapi/app.py <<'PY'
+          {{APP_CODE}}
+          PY
+          chown ec2-user:ec2-user /home/ec2-user/fastapi/app.py
+
+          cat >/etc/systemd/system/fastapi.service <<'EOF'
+          [Unit]
+          Description=FastAPI Service
+          After=network-online.target
+
+          [Service]
+          User=ec2-user
+          WorkingDirectory=/home/ec2-user/fastapi
+          Environment=DB_HOST={{DB_HOST}}
+          Environment=DB_PORT={{DB_PORT}}
+          Environment=DB_USER={{DB_USER}}
+          Environment=DB_PASS={{DB_PASS}}
+          Environment=DB_NAME={{DB_NAME}}
+          Environment=DB_TABLE=dólar
+          ExecStart=/usr/bin/python3 -m uvicorn app:app --host 0.0.0.0 --port 8000
+          Restart=always
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          systemctl daemon-reload
+          systemctl enable --now fastapi
+          UD
+
+          # inject app code and envs
+          APP_CODE=$(sed 's/[&/\]/\\&/g' fastapi/app.py)
+          sed -i "s/{{APP_CODE}}/$APP_CODE/" user-data.sh
+          sed -i "s/{{DB_HOST}}/${DB_HOST}/" user-data.sh
+          sed -i "s/{{DB_PORT}}/${DB_PORT:-3306}/" user-data.sh
+          sed -i "s/{{DB_USER}}/${DB_USER}/" user-data.sh
+          sed -i "s/{{DB_PASS}}/${DB_PASS}/" user-data.sh
+          sed -i "s/{{DB_NAME}}/${DB_NAME}/" user-data.sh
+
+          INSTANCE_ID=$(aws ec2 run-instances \
+            --image-id "$AMI_ID" \
+            --instance-type t3.micro \
+            --security-group-ids "$SG_ID" \
+            --user-data file://user-data.sh \
+            --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=fastapi-dolar}]' \
+            --query 'Instances[0].InstanceId' --output text)
+
+          aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+          PUB_IP=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+            --query "Reservations[0].Instances[0].PublicIpAddress" --output text)
+          echo "PUBLIC_IP=$PUB_IP" >> $GITHUB_ENV
+          echo "FastAPI running at http://$PUB_IP:8000"
+
+      - name: Output App URL (by IP)
+        run: |
+          echo "FastAPI:  http://${PUBLIC_IP}:8000"
+          echo "Health:   http://${PUBLIC_IP}:8000/health"
+          echo "POST ex.: curl -X POST http://${PUBLIC_IP}:8000/query -H 'Content-Type: application/json' -d '{\"start\":\"2025-09-10 17:00\",\"end\":\"2025-09-10 19:00\"}'"
